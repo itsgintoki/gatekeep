@@ -1,26 +1,27 @@
-// ============================================================================
-// src/modules/resolve/* — PUBLIC LINK UNLOCK (no login; the heart of GateKeep)
-// ----------------------------------------------------------------------------
-// Mounted LAST in app.ts under resolveLimiter (60/min) so /:slug can't
-// swallow /auth, /notes, etc. Two-step frontend flow:
-//   GET  /:slug       -> inspectLink: returns {requiresPassphrase, isEncrypted?}
-//                       (lets UI decide which password fields to show WITHOUT
-//                       spending a read).
-//   POST /:slug       -> resolveLink {passphrase?, notePassphrase?}: verifies
-//                       link passphrase (argon2), pre-verifies note decryption
-//                       BEFORE consuming the read (so a typo on a 1-read link
-//                       doesn't burn it), mints signed attachment URLs, then
-//                       consumeLink() atomically increments + logs + queues
-//                       webhooks. Wrong passphrase -> 401 (no read spent).
-// Status codes: 404 unknown/deleted, 410 burned/expired (Gone, not Not Found
-// — tells clients "existed but dead"), 401 bad passphrase.
-// ============================================================================
 import { Router } from "express";
-import * as ResolveController from "./resolve.controller";
+import { z } from "zod";
+import * as ResolveService from "./resolve.service";
+import { param } from "../../lib/http";
+
+const accessLinkSchema = z.object({
+  passphrase: z.string().min(1, "Passphrase cannot be empty").max(128).optional(),
+  notePassphrase: z.string().min(1, "Note passphrase cannot be empty").max(128).optional(),
+});
 
 const router = Router();
 
-router.get("/:slug", ResolveController.resolveGet); // Metadata probe (free, no side effects).
-router.post("/:slug", ResolveController.resolvePost); // Actual unlock (spends a read).
+router.get("/:slug", async (req, res) => {
+  res.json(await ResolveService.inspectLink(param(req.params.slug)));
+});
+
+router.post("/:slug", async (req, res) => {
+  const { passphrase, notePassphrase } = accessLinkSchema.parse(req.body);
+  const ctx = {
+    ip: (req.ip || "unknown").slice(0, 45),
+    userAgent: typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : undefined,
+    referrer: typeof req.headers["referer"] === "string" ? req.headers["referer"] : undefined,
+  };
+  res.json(await ResolveService.resolveLink(param(req.params.slug), passphrase, ctx, notePassphrase));
+});
 
 export default router;

@@ -1,93 +1,54 @@
-// ============================================================================
-// src/lib/userAgent.ts — TINY ZERO-DEP UA PARSER (for link analytics)
-// ----------------------------------------------------------------------------
-// parseUserAgent(raw UA string) -> { browser, os, device }. Rule-list based:
-// checks lowercase UA for token substrings (BOT_TOKENS first so crawlers
-// aren't misclassified as Chrome). Used in TWO places:
-//   1. resolve.service consumeLink — stamps each accessLogs row at view time.
-//   2. links.service getLinkAnalytics — backfills display names for old rows.
-// Deliberately coarse (no versions) — enough for dashboard breakdowns
-// without pulling in ua-parser-js. Unknown UAs -> "Unknown"/"unknown".
-// ============================================================================
 export interface ParsedUserAgent {
   browser: string;
   os: string;
   device: "desktop" | "mobile" | "tablet" | "bot" | "unknown";
 }
 
-interface DetectionRule {
-  label: string;
-  includes: readonly string[];
-  excludes?: readonly string[];
-}
-
-const BOT_TOKENS = [
-  "bot",
-  "crawler",
-  "spider",
-  "slurp",
-  "discordbot",
-  "slackbot",
-  "twitterbot",
-] as const;
-
-const TABLET_TOKENS = ["ipad", "tablet", "kindle"] as const;
-const MOBILE_TOKENS = ["mobile", "iphone", "ipod", "android"] as const;
-
-const OS_RULES: readonly DetectionRule[] = [
-  { label: "Windows 10/11", includes: ["windows nt 10.0", "windows nt 11.0"] },
-  { label: "Windows", includes: ["windows"] },
-  { label: "iOS", includes: ["iphone", "ipad", "ipod"] },
-  { label: "macOS", includes: ["mac os x"] },
-  { label: "Android", includes: ["android"] },
-  { label: "Linux", includes: ["linux"] },
-];
-
-const BROWSER_RULES: readonly DetectionRule[] = [
-  { label: "Microsoft Edge", includes: ["edg/", "edge/"] },
-  { label: "Opera", includes: ["opr/", "opera/"] },
-  { label: "Google Chrome", includes: ["chrome/"], excludes: ["chromium"] },
-  { label: "Mozilla Firefox", includes: ["firefox/"] },
-  { label: "Apple Safari", includes: ["safari/"], excludes: ["chrome"] },
-  { label: "API Client", includes: ["curl/", "postmanruntime", "httpie"] },
-];
-
-function includesAny(value: string, tokens: readonly string[]): boolean {
-  return tokens.some((token) => value.includes(token));
-}
-
-function detectLabel(
-  value: string,
-  rules: readonly DetectionRule[],
-  fallback: string
-): string {
-  const match = rules.find(
-    (rule) =>
-      includesAny(value, rule.includes) &&
-      (!rule.excludes || !includesAny(value, rule.excludes))
-  );
-  return match?.label ?? fallback;
-}
+const UNKNOWN: ParsedUserAgent = { browser: "Unknown", os: "Unknown", device: "unknown" };
+const UA_CACHE_MAX = 2048;
+const uaCache = new Map<string, ParsedUserAgent>();
 
 export function parseUserAgent(ua: string | undefined | null): ParsedUserAgent {
-  if (!ua) {
-    return { browser: "Unknown", os: "Unknown", device: "unknown" };
+  if (!ua) return UNKNOWN;
+  const cached = uaCache.get(ua);
+  if (cached) return cached;
+
+  const s = ua.toLowerCase();
+  let parsed: ParsedUserAgent;
+
+  if (s.includes("bot") || s.includes("crawler") || s.includes("spider") || s.includes("slurp")) {
+    parsed = { browser: "Bot/Crawler", os: "Unknown", device: "bot" };
+  } else {
+    const device =
+      s.includes("ipad") || s.includes("tablet") || s.includes("kindle")
+        ? "tablet"
+        : s.includes("mobile") || s.includes("iphone") || s.includes("ipod") || s.includes("android")
+          ? "mobile"
+          : "desktop";
+
+    let browser = "Unknown";
+    if (s.includes("edg/") || s.includes("edge/")) browser = "Microsoft Edge";
+    else if (s.includes("opr/") || s.includes("opera/")) browser = "Opera";
+    else if (s.includes("chrome/") && !s.includes("chromium")) browser = "Google Chrome";
+    else if (s.includes("firefox/")) browser = "Mozilla Firefox";
+    else if (s.includes("safari/") && !s.includes("chrome")) browser = "Apple Safari";
+    else if (s.includes("curl/") || s.includes("postmanruntime") || s.includes("httpie")) browser = "API Client";
+
+    let os = "Unknown";
+    if (s.includes("windows nt 10.0") || s.includes("windows nt 11.0")) os = "Windows 10/11";
+    else if (s.includes("windows")) os = "Windows";
+    else if (s.includes("iphone") || s.includes("ipad") || s.includes("ipod")) os = "iOS";
+    else if (s.includes("mac os x")) os = "macOS";
+    else if (s.includes("android")) os = "Android";
+    else if (s.includes("linux")) os = "Linux";
+
+    parsed = { browser, os, device };
   }
 
-  const normalized = ua.toLowerCase();
-  if (includesAny(normalized, BOT_TOKENS)) {
-    return { browser: "Bot/Crawler", os: "Unknown", device: "bot" };
+  if (uaCache.size >= UA_CACHE_MAX) {
+    const oldest = uaCache.keys().next().value;
+    if (oldest !== undefined) uaCache.delete(oldest);
   }
-
-  const device = includesAny(normalized, TABLET_TOKENS)
-    ? "tablet"
-    : includesAny(normalized, MOBILE_TOKENS)
-      ? "mobile"
-      : "desktop";
-
-  return {
-    browser: detectLabel(normalized, BROWSER_RULES, "Unknown"),
-    os: detectLabel(normalized, OS_RULES, "Unknown"),
-    device,
-  };
+  uaCache.set(ua, parsed);
+  return parsed;
 }

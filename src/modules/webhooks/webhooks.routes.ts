@@ -1,27 +1,32 @@
-// ============================================================================
-// src/modules/webhooks/* — OUTBOUND NOTIFICATION ENDPOINTS (owner CRUD)
-// ----------------------------------------------------------------------------
-// Lets a user register an HTTPS URL that GateKeep POSTs to on link events.
-//   POST   /webhooks/     {url} -> {id,url,secret,createdAt} (secret shown ONCE)
-//   GET    /webhooks/     paginated list (secret OMITTED — list is safe to log)
-//   GET    /webhooks/:id  detail incl. secret (needed to verify signatures)
-//   DELETE /webhooks/:id  remove (links keep working, webhookId SET NULL)
-// Actual delivery is async via webhook_deliveries outbox — see lib/webhook.ts
-// (worker) + lib/webhookHttp.ts (SSRF-safe POST). Validation here is shallow
-// (HTTPS check); the deep DNS/BlockList check lives in the service.
-// ============================================================================
 import { Router } from "express";
-import * as WebhooksController from "./webhooks.controller";
+import { z } from "zod";
+import * as WebhooksService from "./webhooks.service";
+import { paginationQuerySchema, param } from "../../lib/http";
 import { authenticate } from "../../middleware/authenticate";
 
-const router = Router();
+const createWebhookSchema = z.object({
+  url: z.string().url("Must be a valid HTTPS URL").refine((v) => new URL(v).protocol === "https:", "Webhook URL must use HTTPS"),
+});
 
-// All webhook management routes require authentication
+const router = Router();
 router.use(authenticate);
 
-router.post("/", WebhooksController.createWebhook);
-router.get("/", WebhooksController.listWebhooks);
-router.get("/:id", WebhooksController.getWebhook);
-router.delete("/:id", WebhooksController.deleteWebhook);
+router.post("/", async (req, res) => {
+  res.status(201).json(await WebhooksService.createWebhook(req.user!.id, createWebhookSchema.parse(req.body)));
+});
+
+router.get("/", async (req, res) => {
+  const { page, limit } = paginationQuerySchema.parse(req.query);
+  res.json({ data: await WebhooksService.listWebhooks(req.user!.id, page, limit), page, limit });
+});
+
+router.get("/:id", async (req, res) => {
+  res.json(await WebhooksService.getWebhook(param(req.params.id), req.user!.id));
+});
+
+router.delete("/:id", async (req, res) => {
+  await WebhooksService.deleteWebhook(param(req.params.id), req.user!.id);
+  res.status(204).send();
+});
 
 export default router;

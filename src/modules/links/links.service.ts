@@ -1,303 +1,114 @@
-// ============================================================================
-// [Phase 2 — Core domain] src/modules/links/links.service.ts — LINK LIFECYCLE
-// See NAVIGATION.md Phase 2.3. WHAT: slug mint + passphrase hash + analytics.
-// WHY hash (not encrypt) passphrase: verify-only. WHY 5× slug retry: 7-char
-// collisions rare but possible. DESIGN: never return hash, only hasPassphrase.
-// ----------------------------------------------------------------------------
-// createLink: verifies note belongs to user -> verifies webhook belongs to
-//   user (if any) -> argon2-hashes optional passphrase (same params as
-//   passwords) -> generates collision-checked slug (5 tries) -> INSERT.
-//   Response maps passphraseHash -> hasPassphrase (never leak the hash).
-// listLinks: two-step (notes for titles, then links via inArray(noteIds))
-//   because links carry no title themselves; noteTitleMap joins them in JS.
-// getLink/deleteLink: ownership enforced by joining link.note and comparing
-//   note.userId (404 if cross-user, avoiding user-enumeration).
-// getLinkAnalytics: SEVEN parallel queries (Promise.all) over accessLogs:
-//   totals + unique IPs, GROUP BYs for date/browser/os/device/referrer
-//   (raw SQL fragments via drizzle sql`` for to_char/COALESCE), plus latest
-//   15 logs. IPs partially masked (1.2.3.***), IPv6 shown fully (can't mask
-//   the same way). toBreakdown() converts [{label,count}] -> {label:count}.
-// ============================================================================
 import argon2 from "argon2";
-import { and, eq, isNull, desc, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { db } from "../../db/index";
-import { links, notes, accessLogs, webhooks } from "../../db/schema";
+import { links, notes, webhooks } from "../../db/schema";
 import { generateSlug } from "../../lib/base62";
+import { ARGON2_OPTIONS, httpError } from "../../lib/http";
 import { parseUserAgent } from "../../lib/userAgent";
-import type { CreateLinkInput } from "./links.validation";
 
-const ARGON2_OPTIONS = {
-  type: 2 as const,
-  memoryCost: 65536,
-  timeCost: 3,
-  parallelism: 4,
-};
+export interface CreateLinkInput { noteId: string; passphrase?: string; expiresAt?: Date; maxReads?: number; webhookId?: string }
+interface AggRow { grp: number; dt: string | null; br: string | null; os: string | null; dv: string | null; rf: string | null; cnt: number; uniq: number }
+interface RecentRow { ip: string; userAgent: string | null; referrer: string | null; browser: string | null; os: string | null; device: string | null; accessedAt: string | Date }
+
+const isUniqueViolation = (err: unknown) =>
+  Boolean(err && typeof err === "object" && ((err as { code?: string }).code === "23505" || (err as { cause?: { code?: string } }).cause?.code === "23505"));
+
+function formatLink<T extends { id: string; noteId: string; slug: string; passphraseHash: string | null; expiresAt: Date | null; maxReads: number | null; readsCount: number; isBurned: boolean; webhookId: string | null; createdAt: Date }, E extends Record<string, unknown> = Record<string, never>>(link: T, extra?: E) {
+  return { id: link.id, noteId: link.noteId, ...extra, slug: link.slug, hasPassphrase: Boolean(link.passphraseHash), expiresAt: link.expiresAt, maxReads: link.maxReads, readsCount: link.readsCount, isBurned: link.isBurned, webhookId: link.webhookId, createdAt: link.createdAt };
+}
+
+async function requireOwnedLink(linkId: string, userId: string, requireLiveNote = true) {
+  const link = await db.query.links.findFirst({
+    where: eq(links.id, linkId),
+    with: { note: { columns: { id: true, userId: true, title: true, isEncrypted: true, deletedAt: true } } },
+  });
+  if (!link || !link.note || link.note.userId !== userId || (requireLiveNote && link.note.deletedAt !== null)) throw httpError(404, "Link not found");
+  return link;
+}
 
 export async function createLink(userId: string, data: CreateLinkInput) {
-  const note = await db.query.notes.findFirst({
-    where: and(
-      eq(notes.id, data.noteId),
-      eq(notes.userId, userId),
-      isNull(notes.deletedAt)
-    ),
-    columns: { id: true },
-  });
-
-  if (!note) {
-    throw Object.assign(new Error("Note not found"), { status: 404 });
+  const note = await db.query.notes.findFirst({ where: and(eq(notes.id, data.noteId), eq(notes.userId, userId), isNull(notes.deletedAt)), columns: { id: true } });
+  if (!note) throw httpError(404, "Note not found");
+  if (data.webhookId && !(await db.query.webhooks.findFirst({ where: and(eq(webhooks.id, data.webhookId), eq(webhooks.userId, userId)), columns: { id: true } }))) {
+    throw httpError(404, "Webhook not found");
   }
-  if (data.webhookId) {
-    const webhook = await db.query.webhooks.findFirst({
-      where: and(
-        eq(webhooks.id, data.webhookId),
-        eq(webhooks.userId, userId)
-      ),
-      columns: { id: true },
-    });
-    if (!webhook) {
-      throw Object.assign(new Error("Webhook not found"), { status: 404 });
+
+  const passphraseHash = data.passphrase ? await argon2.hash(data.passphrase, ARGON2_OPTIONS) : null;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      const [link] = await db.insert(links).values({ noteId: data.noteId, slug: generateSlug(7), passphraseHash, expiresAt: data.expiresAt ?? null, maxReads: data.maxReads ?? null, webhookId: data.webhookId ?? null }).returning();
+      return formatLink(link);
+    } catch (err) {
+      if (!isUniqueViolation(err) || attempt === 4) throw err;
     }
   }
-
-  let passphraseHash: string | null = null;
-  if (data.passphrase) {
-    // Hash (not encrypt): verification only needs argon2.verify on unlock.
-    passphraseHash = await argon2.hash(data.passphrase, ARGON2_OPTIONS);
-  }
-
-  // Short slugs can collide; retry with a fresh random value (5 attempts is
-  // plenty at 7 chars / ~2T space). DB unique constraint is the final guard.
-  let slug = "";
-  let attempts = 0;
-  while (attempts < 5) {
-    slug = generateSlug(7);
-    const existing = await db.query.links.findFirst({
-      where: eq(links.slug, slug),
-      columns: { id: true },
-    });
-    if (!existing) break;
-    attempts++;
-  }
-
-  const [link] = await db
-    .insert(links)
-    .values({
-      noteId: data.noteId,
-      slug,
-      passphraseHash,
-      expiresAt: data.expiresAt ?? null,
-      maxReads: data.maxReads ?? null,
-      webhookId: data.webhookId ?? null,
-    })
-    .returning();
-
-  return {
-    id: link.id,
-    noteId: link.noteId,
-    slug: link.slug,
-    hasPassphrase: Boolean(link.passphraseHash), // Don't expose the hash itself.
-    expiresAt: link.expiresAt,
-    maxReads: link.maxReads,
-    readsCount: link.readsCount,
-    isBurned: link.isBurned,
-    webhookId: link.webhookId,
-    createdAt: link.createdAt,
-  };
+  throw httpError(500, "Failed to generate unique link slug");
 }
 
 export async function listLinks(userId: string, page: number, limit: number) {
-  const offset = (page - 1) * limit;
-
-  const userNotes = await db.query.notes.findMany({
-    where: and(eq(notes.userId, userId), isNull(notes.deletedAt)),
-    columns: { id: true, title: true },
-  });
-
-  if (userNotes.length === 0) {
-    return [];
-  }
-
-  const noteIds = userNotes.map((n) => n.id);
-  const noteTitleMap = new Map(userNotes.map((n) => [n.id, n.title]));
-
-  const rows = await db.query.links.findMany({
-    where: inArray(links.noteId, noteIds),
-    orderBy: desc(links.createdAt),
-    limit,
-    offset,
-  });
-
-  return rows.map((l) => ({
-    id: l.id,
-    noteId: l.noteId,
-    noteTitle: noteTitleMap.get(l.noteId),
-    slug: l.slug,
-    hasPassphrase: Boolean(l.passphraseHash),
-    expiresAt: l.expiresAt,
-    maxReads: l.maxReads,
-    readsCount: l.readsCount,
-    isBurned: l.isBurned,
-    webhookId: l.webhookId,
-    createdAt: l.createdAt,
-  }));
+  const rows = await db
+    .select({ id: links.id, noteId: links.noteId, noteTitle: notes.title, slug: links.slug, passphraseHash: links.passphraseHash, expiresAt: links.expiresAt, maxReads: links.maxReads, readsCount: links.readsCount, isBurned: links.isBurned, webhookId: links.webhookId, createdAt: links.createdAt })
+    .from(links)
+    .innerJoin(notes, eq(links.noteId, notes.id))
+    .where(and(eq(notes.userId, userId), isNull(notes.deletedAt)))
+    .orderBy(desc(links.createdAt))
+    .limit(limit)
+    .offset((page - 1) * limit);
+  return rows.map((row) => formatLink(row, { noteTitle: row.noteTitle }));
 }
 
 export async function getLink(linkId: string, userId: string) {
-  const link = await db.query.links.findFirst({
-    where: eq(links.id, linkId),
-    with: {
-      note: {
-        columns: { id: true, userId: true, title: true, isEncrypted: true, deletedAt: true },
-      },
-    },
-  });
-
-  if (!link || !link.note || link.note.userId !== userId || link.note.deletedAt !== null) {
-    throw Object.assign(new Error("Link not found"), { status: 404 });
-  }
-
-  return {
-    id: link.id,
-    noteId: link.noteId,
-    noteTitle: link.note.title,
-    isNoteEncrypted: link.note.isEncrypted,
-    slug: link.slug,
-    hasPassphrase: Boolean(link.passphraseHash),
-    expiresAt: link.expiresAt,
-    maxReads: link.maxReads,
-    readsCount: link.readsCount,
-    isBurned: link.isBurned,
-    webhookId: link.webhookId,
-    createdAt: link.createdAt,
-  };
+  const link = await requireOwnedLink(linkId, userId);
+  return formatLink(link, { noteTitle: link.note.title, isNoteEncrypted: link.note.isEncrypted });
 }
 
 export async function deleteLink(linkId: string, userId: string) {
-  const link = await db.query.links.findFirst({
-    where: eq(links.id, linkId),
-    with: {
-      note: {
-        columns: { userId: true },
-      },
-    },
-  });
-
-  if (!link || !link.note || link.note.userId !== userId) {
-    throw Object.assign(new Error("Link not found"), { status: 404 });
-  }
-
+  await requireOwnedLink(linkId, userId, false);
   await db.delete(links).where(eq(links.id, linkId));
 }
 
-interface AggregationRow {
-  label: string;
-  count: number;
-}
-
-function toBreakdown(rows: AggregationRow[]): Record<string, number> {
-  return Object.fromEntries(rows.map((row) => [row.label, Number(row.count)]));
-}
-
 export async function getLinkAnalytics(linkId: string, userId: string) {
-  const link = await db.query.links.findFirst({
-    where: eq(links.id, linkId),
-    with: {
-      note: {
-        columns: { userId: true, title: true, deletedAt: true },
-      },
-    },
-  });
+  const link = await requireOwnedLink(linkId, userId);
+  const { rows } = await db.execute<{ agg_rows: AggRow[] | null; recent_rows: RecentRow[] }>(sql`
+    WITH scoped AS (
+      SELECT ip, user_agent, referrer, browser, os, device, referrer_host, accessed_at FROM access_logs WHERE link_id = ${linkId}
+    ),
+    agg AS (
+      SELECT
+        GROUPING(to_char(accessed_at, 'YYYY-MM-DD'), COALESCE(browser, 'Unknown'), COALESCE(os, 'Unknown'), COALESCE(device, 'unknown'), COALESCE(referrer_host, 'Direct / None'))::int AS grp,
+        to_char(accessed_at, 'YYYY-MM-DD') AS dt, COALESCE(browser, 'Unknown') AS br, COALESCE(os, 'Unknown') AS os, COALESCE(device, 'unknown') AS dv, COALESCE(referrer_host, 'Direct / None') AS rf,
+        count(*)::int AS cnt, count(DISTINCT ip)::int AS uniq
+      FROM scoped
+      GROUP BY GROUPING SETS ((), (to_char(accessed_at, 'YYYY-MM-DD')), (COALESCE(browser, 'Unknown')), (COALESCE(os, 'Unknown')), (COALESCE(device, 'unknown')), (COALESCE(referrer_host, 'Direct / None')))
+    ),
+    recent AS (
+      SELECT ip, user_agent AS "userAgent", referrer, browser, os, device, accessed_at AS "accessedAt" FROM scoped ORDER BY accessed_at DESC LIMIT 15
+    )
+    SELECT (SELECT json_agg(agg) FROM agg) AS agg_rows, (SELECT COALESCE(json_agg(recent), '[]'::json) FROM recent) AS recent_rows
+  `);
 
-  // Same ownership guard as getLink: only the note owner sees analytics.
-  if (!link || !link.note || link.note.userId !== userId || link.note.deletedAt !== null) {
-    throw Object.assign(new Error("Link not found"), { status: 404 });
+  const row = rows[0];
+  let totalClicks = 0, uniqueVisitors = 0;
+  const clicksByDate: Record<string, number> = {}, browsers: Record<string, number> = {}, operatingSystems: Record<string, number> = {}, devices: Record<string, number> = {}, topReferrers: Record<string, number> = {};
+  for (const r of row?.agg_rows ?? []) {
+    if (r.grp === 31) { totalClicks = Number(r.cnt); uniqueVisitors = Number(r.uniq); }
+    else if (r.grp === 15 && r.dt) clicksByDate[r.dt] = Number(r.cnt);
+    else if (r.grp === 23 && r.br) browsers[r.br] = Number(r.cnt);
+    else if (r.grp === 27 && r.os) operatingSystems[r.os] = Number(r.cnt);
+    else if (r.grp === 29 && r.dv) devices[r.dv] = Number(r.cnt);
+    else if (r.grp === 30 && r.rf) topReferrers[r.rf] = Number(r.cnt);
   }
 
-  // SQL label expressions: COALESCE turns NULLs into "Unknown" buckets so
-  // GROUP BY never drops rows; to_char buckets clicks per calendar day.
-  const dateLabel = sql<string>`to_char(${accessLogs.accessedAt}, 'YYYY-MM-DD')`;
-  const browserLabel = sql<string>`COALESCE(${accessLogs.browser}, 'Unknown')`;
-  const osLabel = sql<string>`COALESCE(${accessLogs.os}, 'Unknown')`;
-  const deviceLabel = sql<string>`COALESCE(${accessLogs.device}, 'unknown')`;
-  const referrerLabel = sql<string>`COALESCE(${accessLogs.referrerHost}, 'Direct / None')`;
-  const condition = eq(accessLogs.linkId, linkId);
-
-  const [
-    summaryRows,
-    clicksByDateRows,
-    browserRows,
-    osRows,
-    deviceRows,
-    referrerRows,
-    recentLogs,
-  ] = await Promise.all([
-    db
-      .select({
-        totalClicks: sql<number>`count(*)::int`,
-        uniqueVisitors: sql<number>`count(DISTINCT ${accessLogs.ip})::int`,
-      })
-      .from(accessLogs)
-      .where(condition),
-    db
-      .select({ label: dateLabel, count: sql<number>`count(*)::int` })
-      .from(accessLogs)
-      .where(condition)
-      .groupBy(dateLabel),
-    db
-      .select({ label: browserLabel, count: sql<number>`count(*)::int` })
-      .from(accessLogs)
-      .where(condition)
-      .groupBy(browserLabel),
-    db
-      .select({ label: osLabel, count: sql<number>`count(*)::int` })
-      .from(accessLogs)
-      .where(condition)
-      .groupBy(osLabel),
-    db
-      .select({ label: deviceLabel, count: sql<number>`count(*)::int` })
-      .from(accessLogs)
-      .where(condition)
-      .groupBy(deviceLabel),
-    db
-      .select({ label: referrerLabel, count: sql<number>`count(*)::int` })
-      .from(accessLogs)
-      .where(condition)
-      .groupBy(referrerLabel),
-    db.query.accessLogs.findMany({
-      where: condition,
-      orderBy: desc(accessLogs.accessedAt),
-      limit: 15,
-    }),
-  ]);
-
-  const summary = summaryRows[0] ?? { totalClicks: 0, uniqueVisitors: 0 }; // No views yet -> zeros.
   return {
-    linkId: link.id,
-    slug: link.slug,
-    noteTitle: link.note.title,
-    summary: {
-      totalClicks: Number(summary.totalClicks), // pg count() returns string; coerce.
-      uniqueVisitors: Number(summary.uniqueVisitors), // DISTINCT ip count.
-      isBurned: link.isBurned,
-      readsCount: link.readsCount,
-      maxReads: link.maxReads,
-    },
-    breakdown: {
-      clicksByDate: toBreakdown(clicksByDateRows),
-      devices: toBreakdown(deviceRows),
-      browsers: toBreakdown(browserRows),
-      operatingSystems: toBreakdown(osRows),
-      topReferrers: toBreakdown(referrerRows),
-    },
-    recentAccesses: recentLogs.map((log) => {
-      const parsed = parseUserAgent(log.userAgent); // Backfill if row predates parsing.
+    linkId: link.id, slug: link.slug, noteTitle: link.note.title,
+    summary: { totalClicks, uniqueVisitors, isBurned: link.isBurned, readsCount: link.readsCount, maxReads: link.maxReads },
+    breakdown: { clicksByDate, devices, browsers, operatingSystems, topReferrers },
+    recentAccesses: (row?.recent_rows ?? []).map((log) => {
+      const parsed = parseUserAgent(log.userAgent);
       return {
-        ip: log.ip.includes(":") ? log.ip : log.ip.replace(/\.\d+$/, ".***"), // Mask last IPv4 octet (privacy).
-        browser: log.browser ?? parsed.browser,
-        os: log.os ?? parsed.os,
-        device: log.device ?? parsed.device,
-        referrer: log.referrer ?? "Direct",
-        accessedAt: log.accessedAt,
+        ip: log.ip.includes(":") ? log.ip : log.ip.replace(/\.\d+$/, ".***"),
+        browser: log.browser ?? parsed.browser, os: log.os ?? parsed.os, device: log.device ?? parsed.device,
+        referrer: log.referrer ?? "Direct", accessedAt: log.accessedAt instanceof Date ? log.accessedAt : new Date(log.accessedAt),
       };
     }),
   };

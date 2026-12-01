@@ -1,31 +1,50 @@
-// ============================================================================
-// src/modules/links/* — SHARE-LINK MANAGEMENT (owner's private view)
-// ----------------------------------------------------------------------------
-// Contrast with modules/resolve/* (public unlock by slug). Here the OWNER
-// manages links for their notes (all routes authenticate):
-//   POST /links/            create slug for a note (+optional passphrase,
-//                           expiry, maxReads, webhookId)
-//   GET  /links/            paginated list with noteTitle denormalised in JS
-//   GET  /links/:id         single link (ownership checked via joined note)
-//   GET  /links/:id/analytics  dashboard: totals + GROUP BY breakdowns
-//   GET  /links/:id/qr       SVG QR code for /share/:slug (uses `qrcode` lib)
-//   DELETE /links/:id        revoke (cascades accessLogs via FK)
-// Never returns passphraseHash — only hasPassphrase:boolean (hash stays secret).
-// ============================================================================
 import { Router } from "express";
-import * as LinksController from "./links.controller";
+import QRCode from "qrcode";
+import { z } from "zod";
+import * as LinksService from "./links.service";
+import { paginationQuerySchema, param } from "../../lib/http";
 import { authenticate } from "../../middleware/authenticate";
 
-const router = Router();
+const createLinkSchema = z.object({
+  noteId: z.string().uuid("Invalid note ID"),
+  passphrase: z.string().min(4, "Link passphrase must be at least 4 characters").max(128).optional(),
+  expiresAt: z.coerce.date().optional().refine((d) => !d || d.getTime() > Date.now(), {
+    message: "Expiration date must be in the future",
+  }),
+  maxReads: z.number().int().min(1, "Max reads must be at least 1").max(1_000_000).optional(),
+  webhookId: z.string().uuid("Invalid webhook ID").optional(),
+});
 
-// All routes in this router require JWT authentication
+const router = Router();
 router.use(authenticate);
 
-router.post("/", LinksController.createLink);
-router.get("/", LinksController.listLinks);
-router.get("/:id", LinksController.getLink);
-router.get("/:id/analytics", LinksController.getLinkAnalytics);
-router.get("/:id/qr", LinksController.getLinkQr);
-router.delete("/:id", LinksController.deleteLink);
+router.post("/", async (req, res) => {
+  res.status(201).json(await LinksService.createLink(req.user!.id, createLinkSchema.parse(req.body)));
+});
+
+router.get("/", async (req, res) => {
+  const { page, limit } = paginationQuerySchema.parse(req.query);
+  res.json({ data: await LinksService.listLinks(req.user!.id, page, limit), page, limit });
+});
+
+router.get("/:id", async (req, res) => {
+  res.json(await LinksService.getLink(param(req.params.id), req.user!.id));
+});
+
+router.get("/:id/analytics", async (req, res) => {
+  res.json(await LinksService.getLinkAnalytics(param(req.params.id), req.user!.id));
+});
+
+router.get("/:id/qr", async (req, res) => {
+  const link = await LinksService.getLink(param(req.params.id), req.user!.id);
+  const origin = process.env.APP_URL || `${req.protocol}://${req.get("host")}`;
+  const svg = await QRCode.toString(new URL(`/share/${link.slug}`, origin).href, { type: "svg", margin: 4, width: 240 });
+  res.type("image/svg+xml").send(svg);
+});
+
+router.delete("/:id", async (req, res) => {
+  await LinksService.deleteLink(param(req.params.id), req.user!.id);
+  res.status(204).send();
+});
 
 export default router;

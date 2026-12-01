@@ -1,50 +1,81 @@
-// ============================================================================
-// src/lib/base62.ts — SHORT SLUG HELPERS (public link IDs like "aZ3kP9q")
-// ----------------------------------------------------------------------------
-// generateSlug(7): 7 random bytes mapped mod 62 -> ~41 bits of entropy
-// (≈ 2 trillion combos). Collisions are checked in DB with 5 retries
-// (see links.service.ts createLink). Charset avoids ambiguous chars? No —
-// it keeps 0-9a-zA-Z for max density + URL-safety (no escaping needed).
-// encode/decodeBase62: numeric <-> string conversion (currently used by
-// tests / future numeric IDs; slug generation itself uses randomBytes).
-// NOTE: bytes[i] % 62 has tiny modulo bias; acceptable for non-crypto IDs.
-// ============================================================================
-import crypto from "crypto";
+import crypto from "node:crypto";
 
-const BASE62_CHARSET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-const CHARSET_LENGTH = BigInt(BASE62_CHARSET.length);
+const CHARSET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+const CODES = Buffer.from(CHARSET, "ascii");
+const CHUNK_BASE = 218_340_105_584_896n; // 62^8 < 2^53
+const POW62 = [1n, 62n, 3844n, 238328n, 14776336n, 916132832n, 56800235584n, 3521614606208n, CHUNK_BASE] as const;
+const DECODE = new Int8Array(128).fill(-1);
+for (let i = 0; i < 62; i++) DECODE[CHARSET.charCodeAt(i)] = i;
 
-export function generateSlug(length: number = 7): string {
-  const bytes = crypto.randomBytes(length);
-  let slug = "";
-  for (let i = 0; i < length; i++) {
-    slug += BASE62_CHARSET[bytes[i] % 62];
+const POOL_SIZE = 4096;
+const randPool = Buffer.allocUnsafe(POOL_SIZE);
+let randOffset = POOL_SIZE;
+const scratch = Buffer.allocUnsafe(128);
+
+function nextRandomByte(): number {
+  if (randOffset >= POOL_SIZE) {
+    crypto.randomFillSync(randPool);
+    randOffset = 0;
   }
-  return slug;
+  return randPool[randOffset++];
+}
+
+export function generateSlug(length = 7): string {
+  if (length <= 0) return "";
+  const out = length <= 128 ? scratch : Buffer.allocUnsafe(length);
+  for (let i = 0; i < length; i++) {
+    let b = nextRandomByte();
+    while (b >= 248) b = nextRandomByte();
+    out[i] = CODES[b % 62];
+  }
+  return out.toString("ascii", 0, length);
+}
+
+function encodeSafe(v: number, pad = 0): string {
+  if (v === 0 && pad === 0) return "0";
+  let pos = 128;
+  while (v > 0) {
+    const r = v % 62;
+    scratch[--pos] = CODES[r];
+    v = (v - r) / 62;
+  }
+  const target = 128 - pad;
+  while (pos > target) scratch[--pos] = 48; // '0'
+  return scratch.toString("ascii", pos, 128);
 }
 
 export function encodeBase62(num: bigint | number): string {
-  let value = typeof num === "bigint" ? num : BigInt(num);
-  if (value === 0n) return BASE62_CHARSET[0];
-
-  let result = "";
-  while (value > 0n) {
-    const remainder = Number(value % CHARSET_LENGTH);
-    result = BASE62_CHARSET[remainder] + result;
-    value = value / CHARSET_LENGTH;
+  if (typeof num === "number") {
+    if (!Number.isSafeInteger(num) || num < 0) throw new RangeError("Expected a non-negative safe integer");
+    return encodeSafe(num);
   }
-  return result;
+  if (num < 0n) throw new RangeError("Expected a non-negative integer");
+  if (num <= 0x1fffffffffffffn) return encodeSafe(Number(num));
+
+  const chunks: string[] = [];
+  for (let v = num; v > 0n; ) {
+    const q = v / CHUNK_BASE;
+    chunks.push(encodeSafe(Number(v - q * CHUNK_BASE), q > 0n ? 8 : 0));
+    v = q;
+  }
+  return chunks.reverse().join("");
 }
 
 export function decodeBase62(str: string): bigint {
+  const len = str.length;
+  if (len === 0) throw new Error("Invalid Base62 string: empty");
+
   let result = 0n;
-  for (let i = 0; i < str.length; i++) {
-    const char = str[i];
-    const index = BASE62_CHARSET.indexOf(char);
-    if (index === -1) {
-      throw new Error(`Invalid Base62 character: ${char}`);
+  for (let start = 0; start < len; start += 8) {
+    const end = Math.min(start + 8, len);
+    let acc = 0;
+    for (let i = start; i < end; i++) {
+      const code = str.charCodeAt(i);
+      const digit = code < 128 ? DECODE[code] : -1;
+      if (digit === -1) throw new Error(`Invalid Base62 character: ${str[i]}`);
+      acc = acc * 62 + digit;
     }
-    result = result * CHARSET_LENGTH + BigInt(index);
+    result = start === 0 ? BigInt(acc) : result * POW62[end - start] + BigInt(acc);
   }
   return result;
 }
