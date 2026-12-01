@@ -1,0 +1,52 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+
+  integration-ready:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: gatekeep
+          POSTGRES_PASSWORD: gatekeep_secret
+          POSTGRES_DB: gatekeep
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U gatekeep -d gatekeep"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      NODE_ENV: test
+      DATABASE_URL: postgres://gatekeep:gatekeep_secret@127.0.0.1:5432/gatekeep
+      JWT_ACCESS_SECRET: ci-test-access-secret-0123456789abcdef0123456789ab
+      JWT_REFRESH_SECRET: ci-test-refresh-secret-0123456789abcdef0123456789
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - name: Run unit tests
+        run: npm test
+      - name: Run integration tests
+        run: npm run test:integration
