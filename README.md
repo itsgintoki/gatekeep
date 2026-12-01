@@ -5,7 +5,7 @@
 [Live app](https://gatekeep-6lhv.onrender.com) · [Health check](https://gatekeep-6lhv.onrender.com/health) · [Case study](https://anki.site/work/gatekeep.html) · [Source](https://github.com/itsgintoki/gatekeep)
 
 **Stack:** Node.js 22 · TypeScript · Express 5 · PostgreSQL + Drizzle · Supabase Storage · Docker · Render
-**Tests:** 24 unit + 8 integration (Node test runner, real PostgreSQL)
+**Tests:** 33 unit + 8 integration (Node test runner, real PostgreSQL)
 
 ## Contents
 
@@ -271,7 +271,7 @@ Fill in the database connection and JWT secrets in `.env`. Supabase Storage cred
 
 ```sh
 npm run build        # required before integration tests: they serve dist/public
-npm test             # 24 unit tests
+npm test             # 33 unit tests
 npm run test:integration   # 8 integration tests
 npm run typecheck
 ```
@@ -279,6 +279,15 @@ npm run typecheck
 The suite uses Node's built-in test runner (`node --import tsx --test`), not a separate framework. Unit tests cover encryption, Base62, note-content transitions, runtime config, user-agent parsing, the rate limiter, error handling, webhook signing/SSRF, and storage. Integration tests use PostgreSQL and cover the schema contract, ownership and tenant boundaries, cookie sessions, refresh rotation, preview-vs-consume behavior, the passphrase/decrypt/consume ordering, the QR route, and the one-time database copy CLI.
 
 Integration tests use `DATABASE_URL`; use a dedicated test database or a throwaway `DATABASE_SCHEMA`. They create their own users and clean them up afterward.
+
+`verification/verify_invariants.py` models the risky paths as bounded transition systems in Z3: 15 invariants are proved after the fixes, and 8 pre-fix counterexamples (soft-delete TOCTOU, refresh reuse, blocked-request starvation, attempt-5 webhook lock, SSRF IPv6 ranges, empty passphrase, truncated GCM tag, Base62 chunking) are reproduced deliberately.
+
+```sh
+pip install -r verification/requirements.txt
+python3 verification/verify_invariants.py
+```
+
+CI runs unit tests, integration tests against PostgreSQL 17, and the Z3 suite on every push.
 
 ## Repository map
 
